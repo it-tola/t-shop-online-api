@@ -107,6 +107,7 @@ public class CategoryReportServiceImpl implements CategoryReportService {
         if (to != null) {
             specs.add(OrderItemSpecification.orderCreatedBefore(to));
         }
+
         return Specification.allOf(specs);
     }
 

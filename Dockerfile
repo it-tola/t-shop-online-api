@@ -1,4 +1,4 @@
-# ---------------- BUILD STAGE ----------------
+#  BUILD STAGE
 FROM eclipse-temurin:25-jdk AS build
 WORKDIR /app
 
@@ -13,7 +13,7 @@ COPY src ./src
 RUN ./mvnw clean package -Dmaven.test.skip=true
 
 
-# ---------------- RUN STAGE ----------------
+#  RUN STAGE
 FROM eclipse-temurin:25-jre
 WORKDIR /app
 

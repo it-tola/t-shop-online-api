@@ -24,12 +24,14 @@ import kh.gov.nbc.bakong_khqr.model.KHQRData;
 import kh.gov.nbc.bakong_khqr.model.KHQRResponse;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -38,8 +40,12 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class BaKongServiceImpl extends BaKongConfig implements BaKongService {
@@ -82,9 +88,13 @@ public class BaKongServiceImpl extends BaKongConfig implements BaKongService {
             }
 
             if (payment == null) {
-                // First attempt: reserve stock once
-                for (OrderItemDetail item : orderItemDetailRepository.findByIdOrderId(dto.orderId())) {
-                    barCodeService.reduceStock(item.getProduct().getId(), item.getQuantity());
+                // Validate stock availability without deducting yet; stock is deducted once payment is PAID
+                List<OrderItemDetail> items = orderItemDetailRepository.findByIdOrderId(dto.orderId());
+                for (OrderItemDetail item : items) {
+                    int available = Optional.ofNullable(item.getProduct().getAvailableStock()).orElse(0);
+                    if (available < item.getQuantity()) {
+                        return Map.of("error", "Product not enough stock: " + item.getProduct().getId());
+                    }
                 }
 
                 payment = new Payment();
@@ -119,13 +129,31 @@ public class BaKongServiceImpl extends BaKongConfig implements BaKongService {
     }
 
     @Override
+    @Transactional
     @Auditable(actions = AuditActions.UPDATE, module = "PAYMENT", description = "Verified Bakong Payment")
     public Map<String, Object> checkPayment(String md5) {
-        try {
-            if (md5 == null || md5.isBlank()) {
-                return Map.of("error", "md5 is required");
-            }
+        if (md5 == null || md5.isBlank()) {
+            return Map.of("error", "md5 is required");
+        }
 
+        Payment payment = paymentRepository.findByBakongMd5(md5).orElse(null);
+        if (payment == null) {
+            return Map.of(
+                    "responseCode", 1,
+                    "error", "Payment not found"
+            );
+        }
+
+        // Avoid calling Bakong API again for payments already confirmed as PAID
+        if (payment.getStatus() == PaymentStatus.PAID) {
+            Map<String, Object> paidResponse = new LinkedHashMap<>();
+            paidResponse.put("responseCode", 0);
+            paidResponse.put("responseMessage", "Payment already completed");
+            paidResponse.put("paymentStatus", PaymentStatus.PAID.name());
+            return paidResponse;
+        }
+
+        try {
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             headers.setBearerAuth(config.getAccessToken());
@@ -139,25 +167,59 @@ public class BaKongServiceImpl extends BaKongConfig implements BaKongService {
                             new ParameterizedTypeReference<>() {}
                     );
             Map<String, Object> result = response.getBody();
-            Payment payment = paymentRepository.findByBakongMd5(md5)
-                    .orElseThrow(() -> new RuntimeException("Payment not found"));
             boolean success = result != null
                     && "0".equals(String.valueOf(result.get("responseCode")))
                     && result.get("data") != null;
-            if (success) {
-                if (payment.getStatus() != PaymentStatus.PAID) {
-                    payment.setStatus(PaymentStatus.PAID);
-                    payment.setPaidAt(LocalDateTime.now());
-                    paymentRepository.save(payment);
-                    User user = payment.getOrder().getUser();
-                    addToCartService.clearActiveCartItems(user);
 
-                    barCodeService.fulfillOrder(payment.getOrder().getId());
+            if (success) {
+                payment.setStatus(PaymentStatus.PAID);
+                payment.setPaidAt(LocalDateTime.now());
+                paymentRepository.save(payment);
+
+                Order order = payment.getOrder();
+                if (order != null) {
+                    if (order.getUser() != null) {
+                        addToCartService.clearActiveCartItems(order.getUser());
+                    }
+                    // Deduct stock and mark barcodes sold exactly once after payment is confirmed
+                    barCodeService.fulfillOrder(order.getId());
                 }
+
+                Map<String, Object> responseBody = new LinkedHashMap<>(result);
+                responseBody.put("paymentStatus", PaymentStatus.PAID.name());
+                return responseBody;
             }
-            return result != null ? result : Map.of("error", "Empty response from Bakong");
+
+            if (result != null) {
+                Map<String, Object> responseBody = new LinkedHashMap<>(result);
+                responseBody.put("paymentStatus", payment.getStatus().name());
+                return responseBody;
+            }
+            return Map.of(
+                    "responseCode", 1,
+                    "paymentStatus", payment.getStatus().name(),
+                    "error", "Empty response from Bakong"
+            );
+        } catch (HttpStatusCodeException e) {
+            log.warn("Bakong checkPayment HTTP {} for md5 {}: {}",
+                    e.getStatusCode(), md5, e.getResponseBodyAsString());
+            Map<String, Object> errorResponse = new LinkedHashMap<>();
+            errorResponse.put("responseCode", 1);
+            errorResponse.put("httpStatus", e.getStatusCode().value());
+            errorResponse.put("paymentStatus", payment.getStatus().name());
+            errorResponse.put("retryable", e.getStatusCode().is5xxServerError());
+            errorResponse.put("message", e.getStatusCode().value() == HttpStatus.SERVICE_UNAVAILABLE.value()
+                    ? "Bakong service is currently unavailable. Please try again later."
+                    : "Unable to verify Bakong payment right now.");
+            return errorResponse;
         } catch (Exception e) {
-            return Map.of("error", e.getMessage());
+            log.error("Bakong checkPayment failed for md5 {}", md5, e);
+            Map<String, Object> errorResponse = new LinkedHashMap<>();
+            errorResponse.put("responseCode", 1);
+            errorResponse.put("paymentStatus", payment.getStatus().name());
+            errorResponse.put("retryable", true);
+            errorResponse.put("error", e.getMessage());
+            return errorResponse;
         }
     }
 
